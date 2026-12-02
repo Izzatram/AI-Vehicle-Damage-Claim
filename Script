@@ -1,0 +1,301 @@
+<#
+  run_all_24.ps1
+  Sends all 24 test claims (form + damage photo) to the n8n webhook, one after
+  another, and scores the verdicts against test_key.csv.
+
+  Usage (PowerShell):
+    powershell -ExecutionPolicy Bypass -File C:\temp\run_all_24.ps1
+    powershell -ExecutionPolicy Bypass -File C:\temp\run_all_24.ps1 -Only T01,T02,T03
+    powershell -ExecutionPolicy Bypass -File C:\temp\run_all_24.ps1 -Start 10
+
+  Needs: input_test_set.zip extracted to C:\temp\test_set, n8n + Ollama running,
+  and the workflow PUBLISHED (it uses the production URL).
+#>
+
+param(
+    [string[]]$Only   = @(),                 # run only these IDs, e.g. -Only T01,T02
+    [int]$Start       = 1,                   # start at the Nth claim (resume after a stop)
+    [int]$MaxSec      = 1800,                # max seconds to wait for ONE claim
+    [int]$AbortAfter  = 3,                   # stop the run after this many ERRORs in a row
+    [string]$Base     = "C:\temp\test_set",
+    [string]$N8n      = "http://localhost:5678",
+    [string]$Ollama   = "http://localhost:11434"
+)
+
+$Url = "$N8n/webhook/refund-claim"
+
+# -Only T01,T02 arrives as one string when started with -File, so split it
+$ids = @()
+foreach ($o in $Only) { $ids += ($o -split ",") }
+$ids = $ids | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }
+
+# ---------- preflight checks ----------
+$keyFile = Join-Path $Base "test_key.csv"
+if (-not (Test-Path $keyFile)) {
+    Write-Host "test_key.csv not found in $Base - extract input_test_set.zip there first." -ForegroundColor Red
+    exit 1
+}
+
+$n8nCode = & curl.exe -s -o NUL -w "%{http_code}" --max-time 5 "$N8n/healthz"
+if ($n8nCode -ne "200") {
+    Write-Host "n8n is not answering at $N8n (got '$n8nCode'). Start n8n first." -ForegroundColor Red
+    exit 1
+}
+$olCode = & curl.exe -s -o NUL -w "%{http_code}" --max-time 5 $Ollama
+if ($olCode -ne "200") {
+    Write-Host "Ollama is not answering at $Ollama (got '$olCode'). Start Ollama first." -ForegroundColor Red
+    exit 1
+}
+
+$key = @(Import-Csv $keyFile)
+if ($ids.Count -gt 0) { $key = @($key | Where-Object { $ids -contains $_.claim_id }) }
+if ($Start -gt 1)     { $key = @($key | Select-Object -Skip ($Start - 1)) }
+
+$total = $key.Count
+if ($total -eq 0) { Write-Host "No claims selected." -ForegroundColor Yellow; exit 0 }
+
+$resultsFile = Join-Path $Base ("results_" + (Get-Date -Format "yyyyMMdd_HHmmss") + ".csv")
+Write-Host "Preflight OK. Running $total claim(s) against $Url"
+Write-Host "Results file: $resultsFile"
+Write-Host ""
+
+$counts    = @{}
+$n         = 0
+$consecErr = 0
+$runWatch  = [System.Diagnostics.Stopwatch]::StartNew()
+
+foreach ($k in $key) {
+    $n++
+    $id    = $k.claim_id
+    $form  = Join-Path $Base "1_input\descriptions\$($id)_form.png"
+    $photo = Join-Path $Base "1_input\images\$($id)_photo.jpg"
+
+    if (-not (Test-Path $form) -or -not (Test-Path $photo)) {
+        Write-Host "[$n/$total] $id - file(s) missing, skipped" -ForegroundColor Yellow
+        continue
+    }
+
+    $tmp = [System.IO.Path]::GetTempFileName()
+    $sw  = [System.Diagnostics.Stopwatch]::StartNew()
+
+    $http = & curl.exe -s -o $tmp -w "%{http_code}" --max-time $MaxSec -X POST $Url `
+        -F "description_image=@$form" `
+        -F "damage_image=@$photo"
+    $curlExit = $LASTEXITCODE
+    $sw.Stop()
+
+    $body = ""
+    if (Test-Path $tmp) {
+        $body = Get-Content $tmp -Raw -ErrorAction SilentlyContinue
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    }
+    if ($null -eq $body) { $body = "" }
+
+    $j = $null
+    try { $j = $body | ConvertFrom-Json -ErrorAction Stop } catch { }
+
+    $verdict = ""; $confidence = ""; $reason = ""
+    if ($j) {
+        if ($j.verdict)    { $verdict    = [string]$j.verdict }
+        if ($j.confidence) { $confidence = [string]$j.confidence }
+        if ($j.reason)     { $reason     = [string]$j.reason }
+    }
+
+    $expected = $k.expected_result
+    if ($curlExit -ne 0 -or $http -ne "200") {
+        $outcome = "ERROR"
+    }
+    elseif ($verdict -eq "") {
+        $outcome = "NO_VERDICT_IN_RESPONSE"   # workflow ran; check claims_log for the verdict
+    }
+    elseif ($expected -eq "MATCH" -and $verdict -eq "AUTO_APPROVE") {
+        $outcome = "OK"
+    }
+    elseif ($expected -eq "MISMATCH" -and $verdict -eq "MANUAL_REVIEW") {
+        $outcome = "OK"
+    }
+    elseif ($expected -eq "MATCH" -and $verdict -eq "MANUAL_REVIEW") {
+        $outcome = "CAUTIOUS"                 # correct pair sent to human review
+    }
+    else {
+        $outcome = "WRONG"                    # e.g. a mismatched pair was auto-approved
+    }
+
+    if (-not $counts.ContainsKey($outcome)) { $counts[$outcome] = 0 }
+    $counts[$outcome]++
+
+    if ($outcome -eq "ERROR") { $consecErr++ } else { $consecErr = 0 }
+
+    $snippet = $body
+    if ($snippet.Length -gt 300) { $snippet = $snippet.Substring(0, 300) }
+    $snippet = $snippet -replace "[\r\n]+", " "
+
+    [pscustomobject]@{
+        claim_id       = $id
+        expected       = $expected
+        verdict        = $verdict
+        outcome        = $outcome
+        confidence     = $confidence
+        reason         = $reason
+        http_status    = $http
+        curl_exit      = $curlExit
+        seconds        = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+        original_form  = $k.original_form
+        original_photo = $k.original_photo
+        response_start = $snippet
+    } | Export-Csv -Path $resultsFile -Append -NoTypeInformation -Encoding UTF8
+
+    # progress line with a rough time-remaining estimate
+    $avg = $runWatch.Elapsed.TotalSeconds / $n
+    $etaMin = [math]::Round(($avg * ($total - $n)) / 60)
+    $color = "Green"
+    if ($outcome -eq "CAUTIOUS") { $color = "Yellow" }
+    if ($outcome -eq "WRONG" -or $outcome -eq "ERROR" -or $outcome -eq "NO_VERDICT_IN_RESPONSE") { $color = "Red" }
+    Write-Host ("[{0}/{1}] {2}  expected={3}  verdict={4}  -> {5}  ({6}s, ~{7} min left)" -f `
+        $n, $total, $id, $expected, $verdict, $outcome, [math]::Round($sw.Elapsed.TotalSeconds), $etaMin) -ForegroundColor $color
+
+    if ($consecErr -ge $AbortAfter) {
+        Write-Host ""
+        Write-Host "Stopped: $AbortAfter ERRORs in a row (last HTTP status $http, curl exit $curlExit)." -ForegroundColor Red
+        Write-Host "Open n8n > Executions, click the newest run and read the red node's message." -ForegroundColor Red
+        Write-Host "Resume later with:  -Start $($n - $AbortAfter + 1)" -ForegroundColor Yellow
+        break
+    }
+}
+
+Write-Host ""
+Write-Host "Summary:"
+$counts.GetEnumerator() | Sort-Object Name | ForEach-Object { Write-Host ("  {0}: {1}" -f $_.Name, $_.Value) }
+Write-Host ("Total time: {0} min" -f [math]::Round($runWatch.Elapsed.TotalMinutes, 1))
+Write-Host "Full results: $resultsFile"
+
+<#
+  run_claims.ps1
+  Sends every test pair (form + damage photo) to the n8n webhook, one after
+  another, and saves the verdicts to a results CSV.
+
+  Setup:
+    1. Extract input_test_set.zip to C:\temp\test_set
+       (it contains 1_input\descriptions, 1_input\images and test_key.csv)
+    2. n8n and Ollama are running and the workflow is PUBLISHED
+    3. Run:  powershell -ExecutionPolicy Bypass -File C:\temp\run_claims.ps1
+#>
+
+# ---------------- settings ----------------
+$base   = "C:\temp\test_set"                              # where the zip was extracted
+$url    = "http://localhost:5678/webhook/refund-claim"    # production URL (not webhook-test)
+$only   = @()                                             # e.g. @("T01","T02","T03") to run only some; empty = all 24
+$maxSec = 1200                                            # max seconds to wait for ONE claim (CPU models are slow)
+# ------------------------------------------
+
+$keyFile = Join-Path $base "test_key.csv"
+if (-not (Test-Path $keyFile)) {
+    Write-Host "test_key.csv not found in $base - check the extract folder." -ForegroundColor Red
+    exit 1
+}
+
+$key = Import-Csv $keyFile
+if ($only.Count -gt 0) { $key = $key | Where-Object { $only -contains $_.claim_id } }
+
+$resultsFile = Join-Path $base ("results_" + (Get-Date -Format "yyyyMMdd_HHmmss") + ".csv")
+$total  = @($key).Count
+$n      = 0
+$counts = @{}
+
+Write-Host "Running $total claim(s) against $url"
+Write-Host "Results will be saved to $resultsFile"
+Write-Host ""
+
+foreach ($k in $key) {
+    $n++
+    $id    = $k.claim_id
+    $form  = Join-Path $base "1_input\descriptions\$($id)_form.png"
+    $photo = Join-Path $base "1_input\images\$($id)_photo.jpg"
+
+    if (-not (Test-Path $form) -or -not (Test-Path $photo)) {
+        Write-Host "[$n/$total] $id - file(s) missing, skipped" -ForegroundColor Yellow
+        continue
+    }
+
+    $tmp = [System.IO.Path]::GetTempFileName()
+    $sw  = [System.Diagnostics.Stopwatch]::StartNew()
+
+    $http = & curl.exe -s -o $tmp -w "%{http_code}" --max-time $maxSec -X POST $url `
+        -F "description_image=@$form" `
+        -F "damage_image=@$photo"
+    $curlExit = $LASTEXITCODE
+    $sw.Stop()
+
+    $body = ""
+    if (Test-Path $tmp) {
+        $body = Get-Content $tmp -Raw -ErrorAction SilentlyContinue
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    }
+    if ($null -eq $body) { $body = "" }
+
+    # try to read the verdict JSON returned by the workflow
+    $j = $null
+    try { $j = $body | ConvertFrom-Json -ErrorAction Stop } catch { }
+
+    $verdict    = ""
+    $confidence = ""
+    $reason     = ""
+    if ($j) {
+        if ($j.verdict)    { $verdict    = [string]$j.verdict }
+        if ($j.confidence) { $confidence = [string]$j.confidence }
+        if ($j.reason)     { $reason     = [string]$j.reason }
+    }
+
+    # compare with what we expected
+    $expected = $k.expected_result
+    if ($curlExit -ne 0 -or $http -ne "200") {
+        $outcome = "ERROR"
+    }
+    elseif ($verdict -eq "") {
+        $outcome = "NO_VERDICT_IN_RESPONSE"
+    }
+    elseif ($expected -eq "MATCH" -and $verdict -eq "AUTO_APPROVE") {
+        $outcome = "OK"
+    }
+    elseif ($expected -eq "MISMATCH" -and $verdict -eq "MANUAL_REVIEW") {
+        $outcome = "OK"
+    }
+    elseif ($expected -eq "MATCH" -and $verdict -eq "MANUAL_REVIEW") {
+        $outcome = "CAUTIOUS"      # sent to human review although it was a correct pair
+    }
+    else {
+        $outcome = "WRONG"         # e.g. a mismatched pair was auto-approved
+    }
+
+    if (-not $counts.ContainsKey($outcome)) { $counts[$outcome] = 0 }
+    $counts[$outcome]++
+
+    $snippet = $body
+    if ($snippet.Length -gt 300) { $snippet = $snippet.Substring(0, 300) }
+    $snippet = $snippet -replace "[\r\n]+", " "
+
+    [pscustomobject]@{
+        claim_id        = $id
+        expected        = $expected
+        verdict         = $verdict
+        outcome         = $outcome
+        confidence      = $confidence
+        reason          = $reason
+        http_status     = $http
+        curl_exit       = $curlExit
+        seconds         = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+        original_form   = $k.original_form
+        original_photo  = $k.original_photo
+        response_start  = $snippet
+    } | Export-Csv -Path $resultsFile -Append -NoTypeInformation -Encoding UTF8
+
+    $color = "Green"
+    if ($outcome -eq "CAUTIOUS") { $color = "Yellow" }
+    if ($outcome -eq "WRONG" -or $outcome -eq "ERROR" -or $outcome -eq "NO_VERDICT_IN_RESPONSE") { $color = "Red" }
+    Write-Host ("[{0}/{1}] {2}  expected={3}  verdict={4}  -> {5}  ({6}s)" -f $n, $total, $id, $expected, $verdict, $outcome, [math]::Round($sw.Elapsed.TotalSeconds)) -ForegroundColor $color
+}
+
+Write-Host ""
+Write-Host "Done. Summary:"
+$counts.GetEnumerator() | Sort-Object Name | ForEach-Object { Write-Host ("  {0}: {1}" -f $_.Name, $_.Value) }
+Write-Host "Full results: $resultsFile"
