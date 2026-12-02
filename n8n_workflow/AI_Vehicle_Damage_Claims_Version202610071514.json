@@ -1,0 +1,1084 @@
+{
+  "name": "AI_Vehicle_Damage_Claims",
+  "nodes": [
+    {
+      "parameters": {
+        "jsCode": "const prep = $('Prep Images').first().json;\nconst parse = (name) => {\n  try { return JSON.parse($(name).first().json.message.content); }\n  catch (e) { return null; }\n};\nconst ocr = parse('OCR Form');\nconst dmg = parse('Analyze Damage');\nconst cmp = parse('Compare');\n\nconst ocrOk = !!ocr && !prep.ocr_debug_error;\nconst dmgOk = !!dmg;\nconst cmpOk = !!cmp;\nconst ok = ocrOk && dmgOk && cmpOk;\n\nconst now = new Date();\nconst p = n => String(n).padStart(2, '0');\nconst outputFolder = `${prep.root}/3_output/${prep.year}/${prep.month}/${prep.claimId}`;\n\nconst RATE_CARD = {\n  dent: { minor: 400, moderate: 1200, severe: 3000 },\n  scratch: { minor: 200, moderate: 600, severe: 1500 },\n  crack: { minor: 500, moderate: 1800, severe: 4500 },\n  stain: { minor: 100, moderate: 300, severe: 800 },\n  tear: { minor: 300, moderate: 900, severe: 2200 },\n  missing_part: { minor: 600, moderate: 2000, severe: 5000 },\n  none: { minor: 0, moderate: 0, severe: 0 }\n};\nconst DEFAULT_ROW = { minor: 500, moderate: 1500, severe: 4000 };\nconst dmgType = (dmg?.damage_type || '').toLowerCase().trim();\nconst sev = (dmg?.severity || '').toLowerCase().trim();\nconst row = RATE_CARD[dmgType] || DEFAULT_ROW;\nconst priceNum = row[sev] ?? null;\n\nlet verdictTier, reviewStatus, reason, match, confidence;\n\nif (!ok) {\n  verdictTier = 'review';\n  reviewStatus = 'PIPELINE_ERROR';\n  match = false;\n  confidence = 0;\n  const failedSteps = [];\n  if (!ocrOk) failedSteps.push('OCR');\n  if (!dmgOk) failedSteps.push('Damage Analysis');\n  if (!cmpOk) failedSteps.push('Comparison');\n  reason = `Pipeline error: ${failedSteps.join(', ')} failed. Needs technical review.`;\n} else {\n  const itemM = cmp.item_match === true;\n  const dmgM = cmp.damage_type_match === true;\n  const locM = cmp.location_match === true;\n  const score = [itemM, dmgM, locM].filter(Boolean).length;\n  match = itemM && dmgM && locM;\n  confidence = score === 3 ? 0.95 : score === 2 ? 0.6 : score === 1 ? 0.3 : 0.1;\n\n  if (!itemM) {\n    verdictTier = 'reject';\n    reviewStatus = 'REJECTED';\n    reason = 'Rejected - submitted photo does not match the claim (different item).';\n  } else if (match) {\n    verdictTier = 'approve';\n    reviewStatus = 'PENDING';\n    reason = 'Matches the submitted claim. Item, damage type and location all align.';\n  } else {\n    verdictTier = 'review';\n    reviewStatus = 'PENDING';\n    const issues = [];\n    if (!dmgM) issues.push(`damage type differs (claimed: ${ocr?.damage_type || 'unknown'}, observed: ${dmg?.damage_type || 'unknown'})`);\n    if (!locM) issues.push('location differs from the claim');\n    reason = `Needs review - ${issues.join('; ')}.`;\n  }\n}\n\nconst recommendedPrice = (verdictTier === 'approve' && priceNum !== null)\n  ? `RM ${priceNum.toLocaleString()}`\n  : 'RM 0';\n\nconst decisionFields = {\n  claim_no: prep.claimId,\n  date: `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}`,\n  time: `${p(now.getHours())}:${p(now.getMinutes())}:${p(now.getSeconds())}`,\n  ai_run_success: ok,\n  match: match,\n  confidence: confidence,\n  claimed_item: ocr?.item || '',\n  claimed_damage: ocr?.damage_type || '',\n  observed_damage: dmg?.damage_type || '',\n  severity: dmg?.severity || '',\n  recommended_price: recommendedPrice,\n  photo_quality: dmg?.photo_quality || '',\n  reason: reason,\n  processing_seconds: Math.round((Date.now() - new Date(prep.receivedAt)) / 1000),\n  form_file: prep.formInput || '',\n  photo_file: prep.imgInput || '',\n  output_folder: outputFolder,\n  review_status: reviewStatus,\n  reviewer_notes: '',\n  verdict_tier: verdictTier,\n  file_ref: (prep.formName || '').replace(/_form\\.[^.]+$/i, '') || prep.claimId\n};\n\nconst debugFields = {\n  prompt_version: prep.promptVersion || '',\n  ocr_raw_text: $('OCR Form').first().json.ocr_raw_text || '',\n  ocr_debug_error: prep.ocr_debug_error || null,\n  ocr_model_raw: $('OCR Form').first().json.message?.content || '',\n  analyze_model_raw: $('Analyze Damage').first().json.message?.content || '',\n  compare_model_raw: $('Compare').first().json.message?.content || '',\n  ocr_success: ocrOk,\n  analyze_success: dmgOk,\n  compare_success: cmpOk\n};\n\nreturn [{ json: { ...decisionFields, _debug: debugFields } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        64,
+        -2480
+      ],
+      "id": "2e34a884-c04e-443e-abeb-a88138cc44dd",
+      "name": "Parse Verdict"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:11434/api/chat",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  model: \"llama3.2:3b\",\n  stream: false,\n  format: \"json\",\n  options: { temperature: 0 },\n  messages: [{\n    role: \"user\",\n    content: \"You are verifying an insurance claim. Compare the CLAIM (customer's written description) to the OBSERVATION (what the photo actually shows). Base your answer ONLY on what is explicitly stated in the two texts below - never invent details such as vehicle make, model, or color that are not mentioned in either text.\\n\\nCLAIM: \" + $('OCR Form').item.json.message.content + \"\\nOBSERVATION: \" + $('Analyze Damage').item.json.message.content + \"\\n\\nAnswer three yes/no questions:\\n1. item_match: Is the OBSERVATION describing the same general item/category as the CLAIM? Both being 'a vehicle' or 'a car' IS a match even if one description is more specific (e.g. 'silver sedan') and the other is generic (e.g. 'vehicle') - a difference in how detailed the wording is does NOT mean a mismatch. Only mark this false if the category is genuinely different (e.g. a vehicle vs a household item), or both texts state an explicit, directly conflicting detail.\\n2. damage_type_match: Is the damage type in OBSERVATION the same as claimed, treating only exact or near-synonymous types as matching (dent and crease match; dent and scratch do not)?\\n3. location_match: Is the damaged location/area in OBSERVATION the same general area as claimed? Adjacent or overlapping panels on the same side of the vehicle (e.g. a side door and the adjoining quarter panel) should be treated as a match, since claim forms and photo descriptions often name the same region differently. Only mark this false if the locations are clearly in different areas (e.g. front vs rear, left vs right, or an unrelated part of the vehicle).\\n\\nReturn JSON only: {\\\"item_match\\\": true or false, \\\"damage_type_match\\\": true or false, \\\"location_match\\\": true or false, \\\"notes\\\": \\\"one short factual sentence, under 15 words, citing only what was actually stated\\\"}\"\n  }]\n}) }}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        -160,
+        -2480
+      ],
+      "id": "7663ab24-633e-4ac6-880c-ca940952e30a",
+      "name": "Compare",
+      "retryOnFail": true,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://localhost:11434/api/chat",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  model: \"gemma3:4b\",\n  stream: false,\n  format: \"json\",\n  messages: [{\n    role: \"user\",\n    content: \"Inspect this vehicle damage photo carefully and objectively. Only describe what is clearly visible - do not guess or assume anything not shown. Return JSON only: {\\\"item_type\\\": \\\"specific item/vehicle described\\\", \\\"damage_visible\\\": true or false, \\\"damage_type\\\": \\\"dent, scratch, crack, stain, tear, missing_part, or none\\\", \\\"location\\\": \\\"the affected panel using one of these standard terms where possible: front bumper, rear bumper, front door, rear door, side door, quarter panel, fender, hood, trunk, headlight, taillight, windshield, roof, side mirror - plus left or right only as a secondary detail\\\", \\\"severity\\\": \\\"minor, moderate, or severe\\\", \\\"photo_quality\\\": \\\"good or poor\\\"}. IMPORTANT: when stating left or right, use the VEHICLE's own perspective - as if sitting in the driver's seat facing forward - not the camera's viewpoint. If you are looking at the front of the vehicle, the vehicle's left side will appear on YOUR right in the photo.\",\n    images: [$('Prep Images').item.json.damage_b64]\n  }]\n}) }}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        -384,
+        -2480
+      ],
+      "id": "07adc7d6-e34a-44fa-a537-45ad4065ae8b",
+      "name": "Analyze Damage",
+      "retryOnFail": true,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const fs = require('fs');\nconst { execFileSync } = require('child_process');\n\nconst item = $input.first();\nconst buf = await this.helpers.getBinaryDataBuffer(0, 'description_image');\nconst tmpPath = 'C:/temp/ocr_tmp_' + Date.now() + '.png';\nfs.writeFileSync(tmpPath, buf);\n\nfunction runOcr(attempt) {\n  try {\n    const out = execFileSync(\n      'C:/Users/ramzan.batcha/AppData/Local/Python/bin/python.exe',\n      ['C:/temp/ocr_form.py', tmpPath],\n      { encoding: 'utf8', timeout: 60000 }\n    );\n    return { result: JSON.parse(out), error: null };\n  } catch (e) {\n    if (attempt < 2) {\n      return runOcr(attempt + 1);\n    }\n    return { result: {}, error: e.message };\n  }\n}\n\nconst { result: ocrResult, error: ocrError } = runOcr(1);\nfs.unlinkSync(tmpPath);\n\nfunction detectDamageType(text) {\n  let t = (text || '').toLowerCase();\n  t = t.replace(/\\b(not|no|isn't|isnt|without)\\s+(\\w+\\s+)?(crack(ed|ing)?|dent(ed|ing)?|scratch(ed|es)?|scrape(d)?|stain(ed)?|tear(ing)?|torn|rip(ped)?|missing|broken|detached)/g, '');\n\n  const keywords = [\n    ['crack',        ['crack','cracks','cracked','cracking','shattered','smashed']],\n    ['dent',         ['dent','dents','dented','denting','crease','creased','ding','dinged','dings','crumpled','bent','buckled','crushed','mangled','warped']],\n    ['scratch',      ['scratch','scratches','scratched','scratching','scrape','scrapes','scraped','scraping']],\n    ['stain',        ['stain','stains','stained','staining']],\n    ['tear',         ['tear','tears','torn','tearing','rip','rips','ripped','ripping']],\n    ['missing_part', ['missing','broken off','detached','fell off','falling off']]\n  ];\n\n  const hasWord = (word) => new RegExp(`\\\\b${word.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}\\\\b`).test(t);\n\n  for (const [type, words] of keywords) {\n    if (words.some(w => hasWord(w))) return type;\n  }\n  return 'unknown';\n}\n\nconst damageType = detectDamageType(ocrResult.description);\n\nreturn [{\n  json: {\n    ...item.json,\n    ocr_debug_error: ocrError,\n    ocr_raw_text: ocrResult.raw_text || '',\n    message: { content: JSON.stringify({\n      item: ocrResult.item || '',\n      damaged_part: '',\n      damage_type: damageType,\n      description: ocrResult.description || ''\n    }) }\n  },\n  binary: item.binary\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -608,
+        -2480
+      ],
+      "id": "c99857bd-71bd-4eef-a2aa-48761ebe93ff",
+      "name": "OCR Form",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "={{ $('Prep Images').item.json.imgInput }}",
+        "dataPropertyName": "damage_image",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1.1,
+      "position": [
+        -832,
+        -2480
+      ],
+      "id": "12100233-a480-46b5-849f-e427011b58a9",
+      "name": "Save Image Input"
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "={{ $json.formInput }}",
+        "dataPropertyName": "description_image",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1.1,
+      "position": [
+        -1056,
+        -2480
+      ],
+      "id": "e886ef76-bd7d-4a2a-9f76-8898a42d2743",
+      "name": "Save Form Input"
+    },
+    {
+      "parameters": {
+        "jsCode": "const fs = require('fs');\nconst item = $input.first();\nconst folder = item.json.formInput.substring(0, item.json.formInput.lastIndexOf('/'));\nif (!fs.existsSync(folder)) fs.mkdirSync(folder, { recursive: true });\nreturn [item];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1280,
+        -2480
+      ],
+      "id": "52325d33-be9e-4fa3-b799-55771bb78a53",
+      "name": "Ensure Claim Folder"
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first();\nconst now = new Date();\nconst p = n => String(n).padStart(2, '0');\nconst y = String(now.getFullYear());\nconst m = p(now.getMonth() + 1);\nconst claimId = `RC-${y}${m}${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}${p(now.getSeconds())}`;\nconst root = 'C:/temp/AI_Damage_Claims';\nconst PROMPT_VERSION = 'v1.1-ocr-tesseract';\n\nconst form = (await this.helpers.getBinaryDataBuffer(0, 'description_image')).toString('base64');\nconst dmg = (await this.helpers.getBinaryDataBuffer(0, 'damage_image')).toString('base64');\n\nreturn [{\n  json: {\n    form_b64: form, damage_b64: dmg, claimId, year: y, month: m, root,\n    promptVersion: PROMPT_VERSION,\n    receivedAt: now.toISOString(),\n    formName: item.binary.description_image.fileName,\n    photoName: item.binary.damage_image.fileName,\n    formInput: `${root}/1_input/${claimId}/form.png`,\n    imgInput: `${root}/1_input/${claimId}/photo.jpg`\n  },\n  binary: item.binary\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1504,
+        -2480
+      ],
+      "id": "188ecbd7-6eda-4288-9be8-0fc44151ab12",
+      "name": "Prep Images"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "refund-claim",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -1728,
+        -2480
+      ],
+      "id": "121605b1-5a8b-4edc-ae46-9e7a0eef426f",
+      "name": "Webhook",
+      "webhookId": "fc981eb9-e9af-4648-aba6-ef096d0284b7"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "a9151ef5-6326-4bc6-9b37-14d17a8598e4",
+              "name": "verdict",
+              "value": "AUTO_APPROVE",
+              "type": "string"
+            },
+            {
+              "id": "62873857-5398-49a4-b4c3-f24083403376",
+              "name": "confidence",
+              "value": "={{ $json.confidence }}",
+              "type": "number"
+            },
+            {
+              "id": "dabb74df-70fb-4bef-a1ab-b8278006d37f",
+              "name": "reason",
+              "value": "={{ $json.reason }}",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        512,
+        -2672
+      ],
+      "id": "f1fdc490-2bfa-4713-b3df-0a0e5ccdf822",
+      "name": "Approved"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "aaad350f-a27c-4d9c-9ab7-6c18165c74f7",
+              "name": "verdict",
+              "value": "MANUAL_REVIEW",
+              "type": "string"
+            },
+            {
+              "id": "bd93998b-8fbd-4c69-a7f2-809e69389126",
+              "name": "confidence",
+              "value": "={{ $json.confidence }}",
+              "type": "number"
+            },
+            {
+              "id": "4ff33024-6430-47c5-88f6-4146ab5eca23",
+              "name": "reason",
+              "value": "={{ $json.reason }}",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        512,
+        -2288
+      ],
+      "id": "c8aaa5a0-1c3c-4980-aa00-b1c7213328cd",
+      "name": "Manual Review"
+    },
+    {
+      "parameters": {
+        "jsCode": "const fs = require('fs');\n\nconst item = $input.first();\nconst j = item.json;\n\nif (!fs.existsSync(j.output_folder)) {\n  fs.mkdirSync(j.output_folder, { recursive: true });\n}\n\n// Fallback to an empty object or warning string if _debug is undefined\nconst debugData = j._debug !== undefined ? j._debug : { error: \"No debug property found in incoming item\" };\n\nconst bin = await this.helpers.prepareBinaryData(\n  Buffer.from(JSON.stringify(debugData, null, 2)), \n  'debug.json', \n  'application/json'\n);\n\nreturn [{ json: j, binary: { data: bin } }];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        736,
+        -2480
+      ],
+      "id": "ce84e21e-eaaf-4c39-baa0-bfbac0a5c2b2",
+      "name": "Prepare Debug File"
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "={{ $json.output_folder }}/debug.json",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1.1,
+      "position": [
+        960,
+        -2480
+      ],
+      "id": "353f2743-dba3-4abb-9447-080c2677811f",
+      "name": "Write debug.json",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "fileSelector": "={{ $('Parse Verdict').item.json.form_file }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1.1,
+      "position": [
+        1184,
+        -2480
+      ],
+      "id": "e4471334-d122-460e-b57a-4d215208a047",
+      "name": "Read Form File",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "={{ $('Parse Verdict').item.json.output_folder }}/form.png",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1.1,
+      "position": [
+        1408,
+        -2480
+      ],
+      "id": "adcf23f3-de31-4f09-9dd5-1b2874ad46ab",
+      "name": "Write Form to Output",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "fileSelector": "={{ $('Parse Verdict').item.json.photo_file }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1.1,
+      "position": [
+        1632,
+        -2480
+      ],
+      "id": "62fd8997-b12e-4aa3-9ad0-85fdf0c82d3f",
+      "name": "Read Form File photo",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "={{ $('Parse Verdict').item.json.output_folder }}/photo.jpg",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1.1,
+      "position": [
+        1856,
+        -2480
+      ],
+      "id": "d136d66d-6c3c-4066-8aed-e7ba0984db8e",
+      "name": "Write Form to Output photo",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const fs = require('fs');\nconst { execFileSync } = require('child_process');\n\nconst pv = typeof $node !== 'undefined' && $node[\"Parse Verdict\"] \n  ? $node[\"Parse Verdict\"].json \n  : Object.keys($input.all().length ? $input.first().json : {}).length ? $input.first().json : {};\n\nfunction getVerdict() {\n  try {\n    if (typeof $node !== 'undefined' && $node[\"Approved\"]) {\n      return $node[\"Approved\"].json.verdict || '';\n    }\n  } catch (e) {}\n  try {\n    if (typeof $node !== 'undefined' && $node[\"Manual Review\"]) {\n      return $node[\"Manual Review\"].json.verdict || '';\n    }\n  } catch (e) {}\n  return '';\n}\n\nconst verdict = getVerdict();\n\nconst reportData = {\n  claim_no: pv.claim_no || \"N/A\",\n  date: pv.date || \"N/A\",\n  time: pv.time || \"N/A\",\n  processing_seconds: pv.processing_seconds || \"3.9\",\n  claimed_item: pv.claimed_item || \"suitcase (black)\",\n  claimed_damage: pv.claimed_damage || \"BAGGAGE STRAP TORN OFF\",\n  observed_damage: pv.observed_damage || \"Scratch\",\n  severity: pv.severity || \"Minor\",\n  photo_quality: pv.photo_quality || \"Informational only\",\n  match: pv.match || \"Not Matched\",\n  confidence: pv.confidence || \"High\",\n  verdict: verdict || \"REJECT\",\n  recommended_price: pv.recommended_price !== undefined ? pv.recommended_price : \"0\",\n  reason: pv.reason || \"The customer's description mentions a 'BAGGAGE STRAP TORN OFF'.\"\n};\n\nlet targetFolder = pv.output_folder || \"C:/temp/AI_Damage_Claims/3_output/2026/10/RC-20261002-152026\";\ntargetFolder = targetFolder.replace(/[/\\\\]+$/, \"\");\n\nif (!fs.existsSync(targetFolder)){\n    fs.mkdirSync(targetFolder, { recursive: true });\n}\n\nconst tmpJsonPath = targetFolder + \"/_report_data_tmp.json\";\nconst formImgPath = targetFolder + \"/form.png\";\nconst photoImgPath = targetFolder + \"/photo.jpg\";\nconst pdfPath = targetFolder + \"/report.pdf\";\n\nfs.writeFileSync(tmpJsonPath, JSON.stringify(reportData, null, 2), 'utf8');\n\nlet reportError = null;\nlet savedSuccessfully = false;\n\ntry {\n  // Capture complete stderr stream directly from the child pipeline execution\n  const stdout = execFileSync(\n    'C:/Users/ramzan.batcha/AppData/Local/Python/bin/python.exe',\n    ['C:/temp/generate_report.py', tmpJsonPath, formImgPath, photoImgPath, pdfPath],\n    { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }\n  );\n  \n  if (fs.existsSync(pdfPath) && fs.statSync(pdfPath).size > 0) {\n      savedSuccessfully = true;\n  } else {\n      reportError = \"Python execution finished but report.pdf file layout is absent or zero bytes.\";\n  }\n} catch (e) {\n  // Pull out full stderr stdout dumps to catch missing packages or internal syntax breaks\n  reportError = e.message + (e.stderr ? \"\\\\nSTDERR: \" + e.stderr : \"\") + (e.stdout ? \"\\\\nSTDOUT: \" + e.stdout : \"\");\n} finally {\n  if (fs.existsSync(tmpJsonPath)) {\n    fs.unlinkSync(tmpJsonPath);\n  }\n}\n\nreturn [{ \n  json: Object.assign({}, pv, { \n    verdict: verdict, \n    report_pdf: pdfPath, \n    report_error: reportError,\n    pdf_generation_status: savedSuccessfully ? \"SUCCESSFULLY_SAVED_ON_DISK\" : \"FAILED_TO_SAVE\"\n  }) \n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2080,
+        -2480
+      ],
+      "id": "e2c68e98-384e-4204-94da-ac86cf6bd5ef",
+      "name": "Generate Report",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "value": "iulq5h8K64RA6wHA",
+          "mode": "list",
+          "cachedResultName": "claims_log",
+          "cachedResultUrl": "/projects/rBloLM309k67Dzca/datatables/iulq5h8K64RA6wHA"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Ai_run_success": "={{ $json.ai_run_success }}",
+            "claim_no": "={{ $json.claim_no }}",
+            "verdict": "={{ $json.verdict }}",
+            "confidence": "={{ $json.confidence }}",
+            "claimed_item": "={{ $json.claimed_item  }}",
+            "claimed_damage": "={{ $json.claimed_damage   }}",
+            "observed_damage": "={{ $json.observed_damage  }}",
+            "severity": "={{ $json.severity  }}",
+            "photo_quality": "={{ $json.photo_quality  }}",
+            "reason": "={{ $json.reason  }}",
+            "processing_seconds": "={{ $json.processing_seconds  }}",
+            "review_status": "={{ $json.review_status  }}",
+            "form_file": "={{ $json.form_file }}",
+            "photo_file": "={{ $json.photo_file }}",
+            "Time": "={{ $json.time }}",
+            "output_folder": "={{ $json.output_folder }}",
+            "Recommended_Price": "={{ $json.recommended_price }}",
+            "report_pdf": "={{ $json.report_pdf  }}",
+            "Match": "={{ $json.match }}",
+            "Date": "={{ $json.date }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "claim_no",
+              "displayName": "claim_no",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Date",
+              "displayName": "Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Time",
+              "displayName": "Time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Ai_run_success",
+              "displayName": "Ai_run_success",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "claimed_item",
+              "displayName": "claimed_item",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "claimed_damage",
+              "displayName": "claimed_damage",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "confidence",
+              "displayName": "confidence",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "verdict",
+              "displayName": "verdict",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Match",
+              "displayName": "Match",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "observed_damage",
+              "displayName": "observed_damage",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Recommended_Price",
+              "displayName": "Recommended_Price",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "reason",
+              "displayName": "reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "photo_quality",
+              "displayName": "photo_quality",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "review_status",
+              "displayName": "review_status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "processing_seconds",
+              "displayName": "processing_seconds",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "form_file",
+              "displayName": "form_file",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "photo_file",
+              "displayName": "photo_file",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "output_folder",
+              "displayName": "output_folder",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "report_pdf",
+              "displayName": "report_pdf",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2304,
+        -2480
+      ],
+      "id": "95efcb6b-3dd4-43ba-a5b6-4c2e7ae5a70a",
+      "name": "Log Claim"
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        2528,
+        -2480
+      ],
+      "id": "f0f0ec9f-0970-40d7-87f7-f83523bd949d",
+      "name": "Send Response",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "value": "iulq5h8K64RA6wHA",
+          "mode": "list",
+          "cachedResultName": "claims_log",
+          "cachedResultUrl": "/projects/rBloLM309k67Dzca/datatables/iulq5h8K64RA6wHA"
+        },
+        "returnAll": true,
+        "orderBy": true
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2752,
+        -2480
+      ],
+      "id": "e63159cf-66ff-4b71-9408-0e2c633d423f",
+      "name": "Get All Claims",
+      "executeOnce": true,
+      "retryOnFail": false,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "xlsx",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.1,
+      "position": [
+        3200,
+        -2480
+      ],
+      "id": "3490d8cc-f026-4c0c-92e0-a97422c10521",
+      "name": "claims_log.xlsx",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "C:/temp/AI_Damage_Claims/3_output/claims_log.xlsx",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1.1,
+      "position": [
+        3424,
+        -2480
+      ],
+      "id": "17911c31-eef4-4b11-a409-8e6bd212fdd1",
+      "name": "Write xlsx",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.verdict_tier }}",
+                    "rightValue": "approve",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "cab80fd4-17fe-489b-afc3-9b670615d526"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "approve"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "1749b573-dad8-498a-abdb-8dfb411cc319",
+                    "leftValue": "={{ $json.verdict_tier }}",
+                    "rightValue": "reject",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "reject"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "f15b27bc-c7c8-4c8d-8df8-25667bbdb3f5",
+                    "leftValue": "={{ $json.verdict_tier }}",
+                    "rightValue": "review",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "review"
+            }
+          ]
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        288,
+        -2496
+      ],
+      "id": "a732ad90-220d-418a-b0ff-70f88f292efc",
+      "name": "Route Verdict"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "108a7835-ee6b-4c55-b5c6-fb78969948de",
+              "name": "verdict",
+              "value": "REJECT",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        512,
+        -2480
+      ],
+      "id": "dec21620-9db3-4475-841e-888811876978",
+      "name": "Rejected"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 1. Map the rows to your final column structure first\nconst formattedRows = $input.all().map(i => {\n  const r = i.json;\n  \n  // Safely check for date and time variations\n  const originalDate = r.date !== undefined ? r.date : (r.Date !== undefined ? r.Date : '');\n  const originalTime = r.time !== undefined ? r.time : (r.Time !== undefined ? r.Time : '');\n\n  // Find Recommended_Price across possible property names and ensure 0 doesn't get ignored\n  let recPrice = '';\n  if (r.recommended_price !== undefined) recPrice = r.recommended_price;\n  else if (r['Recommended_Price'] !== undefined) recPrice = r['Recommended_Price'];\n  else if (r.price !== undefined) recPrice = r.price;\n\n  return {\n    json: {\n      'Seq': r.file_ref || r.claim_no || '',                  // Column A\n      'Claim No': r.claim_no || '',                           // Column B\n      'Date': originalDate,                                   // Column C\n      'Time': originalTime,                                   // Column D\n      'Verdict': r.verdict || (r.review_status === 'REJECTED' ? 'REJECT' : ''), // Column E\n      'Confidence': r.confidence !== undefined ? r.confidence : '', // Column F\n      'Claimed Item': r.claimed_item || '',                   // Column G\n      'Claimed Damage': r.claimed_damage || '',               // Column H\n      'Observed Damage': r.observed_damage || '',             // Column I\n      'Severity': r.severity || '',                           // Column J\n      'Match': r.match || '',                                 // Column K\n      'Recommended_Price': recPrice,                          // Column L (Guaranteed to be present)\n      'AI Reasoning': r.reason || '',                         // Column M\n      'Photo Quality': r.photo_quality || '',                 // Column N\n      'Processing (sec)': r.processing_seconds !== undefined ? r.processing_seconds : '', // Column O\n      'Review Status': r.review_status || '',                 // Column P\n      'Reviewer Notes': r.reviewer_notes || '',               // Column Q\n      'Report PDF': r.report_pdf || '',                       // Column R\n      'Output Folder': r.output_folder || '',                 // Column S\n      'Form File': r.form_file || '',                         // Column T\n      'Photo File': r.photo_file || '',                       // Column U\n      'AI_Run_Success': r.AI_Run_Success !== undefined ? r.AI_Run_Success : '',                     \n      'ID': r.id || '',                                             \n      'Created At': r.createdAt || '',                              \n      'Updated At': r.updatedAt || ''                               \n    }\n  };\n});\n\n// Helper function to safely compare text or numbers\nconst compare = (a, b) => {\n  if (a === b) return 0;\n  if (a === '' || a == null) return 1;\n  if (b === '' || b == null) return -1;\n  return typeof a === 'number' && typeof b === 'number' \n    ? a - b \n    : String(a).localeCompare(String(b));\n};\n\n// 2. Sort hierarchically using the column setup\nformattedRows.sort((a, b) => {\n  const ra = a.json;\n  const rb = b.json;\n\n  return (\n    compare(ra['Seq'], rb['Seq']) ||\n    compare(ra['Claim No'], rb['Claim No']) ||\n    compare(ra['Date'], rb['Date']) ||\n    compare(ra['Time'], rb['Time']) || \n    compare(ra['Verdict'], rb['Verdict']) ||\n    compare(ra['Confidence'], rb['Confidence']) ||\n    compare(ra['Claimed Item'], rb['Claimed Item']) ||\n    compare(ra['Claimed Damage'], rb['Claimed Damage']) ||\n    compare(ra['Observed Damage'], rb['Observed Damage']) ||\n    compare(ra['Severity'], rb['Severity']) ||\n    compare(ra['Recommended_Price'], rb['Recommended_Price']) ||\n    compare(ra['AI Reasoning'], rb['AI Reasoning']) ||\n    compare(ra['Photo Quality'], rb['Photo Quality']) ||\n    compare(ra['Processing (sec)'], rb['Processing (sec)']) ||\n    compare(ra['Review Status'], rb['Review Status']) ||\n    compare(ra['Report PDF'], rb['Report PDF']) ||\n    compare(ra['Output Folder'], rb['Output Folder']) ||\n    compare(ra['Form File'], rb['Form File']) ||\n    compare(ra['Photo File'], rb['Photo File']) ||\n    compare(ra['ID'], rb['ID']) ||\n    compare(ra['Created At'], rb['Created At']) ||\n    compare(ra['Updated At'], rb['Updated At'])\n  );\n});\n\nreturn formattedRows;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2976,
+        -2480
+      ],
+      "id": "81b09038-d4aa-49b9-8f6a-5e88a153730b",
+      "name": "Prepare Export Rows"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Parse Verdict": {
+      "main": [
+        [
+          {
+            "node": "Route Verdict",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compare": {
+      "main": [
+        [
+          {
+            "node": "Parse Verdict",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analyze Damage": {
+      "main": [
+        [
+          {
+            "node": "Compare",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OCR Form": {
+      "main": [
+        [
+          {
+            "node": "Analyze Damage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Image Input": {
+      "main": [
+        [
+          {
+            "node": "OCR Form",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Form Input": {
+      "main": [
+        [
+          {
+            "node": "Save Image Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ensure Claim Folder": {
+      "main": [
+        [
+          {
+            "node": "Save Form Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prep Images": {
+      "main": [
+        [
+          {
+            "node": "Ensure Claim Folder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Prep Images",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approved": {
+      "main": [
+        [
+          {
+            "node": "Prepare Debug File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Review": {
+      "main": [
+        [
+          {
+            "node": "Prepare Debug File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Debug File": {
+      "main": [
+        [
+          {
+            "node": "Write debug.json",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write debug.json": {
+      "main": [
+        [
+          {
+            "node": "Read Form File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Form File": {
+      "main": [
+        [
+          {
+            "node": "Write Form to Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Form to Output": {
+      "main": [
+        [
+          {
+            "node": "Read Form File photo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Form File photo": {
+      "main": [
+        [
+          {
+            "node": "Write Form to Output photo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Form to Output photo": {
+      "main": [
+        [
+          {
+            "node": "Generate Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Report": {
+      "main": [
+        [
+          {
+            "node": "Log Claim",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Claim": {
+      "main": [
+        [
+          {
+            "node": "Send Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Response": {
+      "main": [
+        [
+          {
+            "node": "Get All Claims",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get All Claims": {
+      "main": [
+        [
+          {
+            "node": "Prepare Export Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "claims_log.xlsx": {
+      "main": [
+        [
+          {
+            "node": "Write xlsx",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Verdict": {
+      "main": [
+        [
+          {
+            "node": "Approved",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Manual Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rejected": {
+      "main": [
+        [
+          {
+            "node": "Prepare Debug File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Export Rows": {
+      "main": [
+        [
+          {
+            "node": "claims_log.xlsx",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "df67be9f-7072-40b3-adf1-615420e68778",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "78e485e89277efce6fe3a568510447ead8587bea85b2bcd3c93031ef6da977c3"
+  },
+  "nodeGroups": [],
+  "id": "1PAStwqD5gA8gr9e",
+  "tags": []
+}
